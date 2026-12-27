@@ -42,10 +42,98 @@ return function(C, R, UI)
         return conn
     end
 
+    local trackOn = false
+    local runOn = false
+    local runEpoch = 0
+    local characterEpoch = 0
+    local invalidCharacters = setmetatable({}, { __mode = "k" })
+    local removedCharacters = setmetatable({}, { __mode = "k" })
+    local suspendCaptured
+    local resumeCaptured
+    local pendingAttempt = nil
+
     local function hrp()
         local ch = lp.Character
-        return ch and ch:FindFirstChild("HumanoidRootPart") or nil
+        if not (ch and ch.Parent) or invalidCharacters[ch] then return nil end
+        local hum = ch:FindFirstChildOfClass("Humanoid")
+        local root = ch:FindFirstChild("HumanoidRootPart")
+        if not (hum and hum.Health > 0 and root and root.Parent) then return nil end
+        if hum:GetState() == Enum.HumanoidStateType.Dead then return nil end
+        return root
     end
+
+    local function newOperation()
+        if not (alive and runOn and trackOn and hrp()) then return nil end
+        return { character = lp.Character, characterEpoch = characterEpoch, runEpoch = runEpoch }
+    end
+
+    local function operationValid(op)
+        return op ~= nil and alive and runOn and trackOn
+            and op.character == lp.Character
+            and op.characterEpoch == characterEpoch and op.runEpoch == runEpoch
+            and hrp() ~= nil
+    end
+
+    local function waitOperation(op, duration)
+        local deadline = os.clock() + math.max(duration, 0)
+        while operationValid(op) and os.clock() < deadline do
+            task.wait(math.min(0.05, deadline - os.clock()))
+        end
+        return operationValid(op)
+    end
+
+    local characterConns = {}
+    local function disconnectCharacter()
+        for _, conn in ipairs(characterConns) do conn:Disconnect() end
+        table.clear(characterConns)
+    end
+
+    local function invalidateCharacter(ch, removing)
+        if ch ~= lp.Character then return end
+        if removing then removedCharacters[ch] = true end
+        invalidCharacters[ch] = true
+        characterEpoch += 1
+        if suspendCaptured then suspendCaptured() end
+    end
+
+    local function watchCharacter(ch)
+        disconnectCharacter()
+        removedCharacters[ch] = nil
+        characterEpoch += 1
+        if suspendCaptured then suspendCaptured() end
+        local watchedHumanoid
+        local function watchHumanoid()
+            local hum = ch:FindFirstChildOfClass("Humanoid")
+            if not hum or hum == watchedHumanoid then return end
+            watchedHumanoid = hum
+            local function refreshLife()
+                if not alive or ch ~= lp.Character or ch:FindFirstChildOfClass("Humanoid") ~= hum then return end
+                if hum.Health <= 0 or hum:GetState() == Enum.HumanoidStateType.Dead then
+                    if not invalidCharacters[ch] then invalidateCharacter(ch) end
+                elseif invalidCharacters[ch] and not removedCharacters[ch] and ch.Parent then
+                    -- Revival may reuse the same character. A new epoch permits
+                    -- fresh work without making any pre-death operation valid.
+                    invalidCharacters[ch] = nil
+                    characterEpoch += 1
+                    if resumeCaptured then resumeCaptured() end
+                end
+            end
+            characterConns[#characterConns + 1] = hum.Died:Connect(function()
+                if ch:FindFirstChildOfClass("Humanoid") == hum then invalidateCharacter(ch) end
+            end)
+            characterConns[#characterConns + 1] = hum.HealthChanged:Connect(refreshLife)
+            characterConns[#characterConns + 1] = hum.StateChanged:Connect(refreshLife)
+            refreshLife()
+        end
+        characterConns[#characterConns + 1] = ch.ChildAdded:Connect(watchHumanoid)
+        watchHumanoid()
+    end
+
+    bind(lp.CharacterRemoving:Connect(function(ch)
+        invalidateCharacter(ch, true)
+    end))
+    bind(lp.CharacterAdded:Connect(watchCharacter))
+    if lp.Character then watchCharacter(lp.Character) end
 
     local function mainPart(obj)
         if not obj or not obj.Parent then return nil end
@@ -390,8 +478,8 @@ return function(C, R, UI)
     local firePromptLastAt = setmetatable({}, { __mode = "k" })
     local FIRE_PROMPT_COOLDOWN = 0.25
 
-    local function triggerPrompt(prompt)
-        if not (prompt and prompt.Parent and prompt.Enabled) then return false end
+    local function triggerPrompt(prompt, op)
+        if not operationValid(op) or not (prompt and prompt.Parent and prompt.Enabled) then return false end
 
         local t = firePromptLastAt[prompt]
         if t and (os.clock() - t) < FIRE_PROMPT_COOLDOWN then return false end
@@ -405,16 +493,19 @@ return function(C, R, UI)
         end)
 
         RunService.Heartbeat:Wait()
+        if not operationValid(op) then return false end
 
         local ok = pcall(function()
             PPS:TriggerPrompt(prompt)
         end)
         if ok then return true end
+        if not operationValid(op) then return false end
 
         local ok2 = pcall(function()
             PPS:TriggerPrompt(prompt, lp)
         end)
         if ok2 then return true end
+        if not operationValid(op) then return false end
 
         local hold = 0
         pcall(function() hold = tonumber(prompt.HoldDuration) or 0 end)
@@ -642,14 +733,17 @@ return function(C, R, UI)
     local hoverConn = nil
     local function hoverFollow()
         local root = hrp()
-        if not root then return end
+        local items = itemsFolder()
+        if not root or not (items and items.Parent) then return end
         local forward = root.CFrame.LookVector
         local right = root.CFrame.RightVector
         local basePos = root.Position + Vector3.new(0, HOLD_OFFSET_Y, 0) + forward * HOLD_FORWARD
 
         for i = #CapturedList, 1, -1 do
             local m = CapturedList[i]
-            if m and m.Parent then
+            if m and m.Parent and isUnderItems(m, items) then
+                if not dragStart(m) then continue end
+                setNoCollideAny(m, true, nil)
                 dragKeepAlive(m)
                 setAnchoredAny(m, true)
 
@@ -663,6 +757,11 @@ return function(C, R, UI)
                 local cf = CFrame.lookAt(pos, pos + forward)
                 pivotAny(m, cf)
             else
+                if m and m.Parent then
+                    setAnchoredAny(m, false)
+                    setNoCollideAny(m, false, CapturedSnaps[m])
+                end
+                dragTrackRelease(m)
                 CapturedSet[m] = nil
                 CapturedSnaps[m] = nil
                 table.remove(CapturedList, i)
@@ -713,7 +812,23 @@ return function(C, R, UI)
         for k, _ in pairs(CapturedSnaps) do CapturedSnaps[k] = nil end
     end
 
-    local function captureInst(inst)
+    suspendCaptured = function()
+        ensureHoverOff()
+        for _, m in ipairs(CapturedList) do
+            if m and m.Parent then
+                setAnchoredAny(m, false)
+                setNoCollideAny(m, false, CapturedSnaps[m])
+            end
+        end
+        for m in pairs(DragActive) do dragTrackRelease(m) end
+    end
+
+    resumeCaptured = function()
+        if alive and hrp() and #CapturedList > 0 then ensureHoverOn() end
+    end
+
+    local function captureInst(inst, op)
+        if not operationValid(op) then return false end
         if not (inst and inst.Parent) then return false end
 
         local itemsRoot = itemsFolder()
@@ -724,7 +839,12 @@ return function(C, R, UI)
 
         refreshDragRemotes()
         if not dragStart(inst) then return false end
-        task.wait(0.06)
+        local drag = DragActive[inst]
+        if not waitOperation(op, 0.06) then
+            if DragActive[inst] == drag then dragTrackRelease(inst) end
+            return false
+        end
+        if not inst.Parent then return false end
         local snap = snapshotInst(inst)
         setNoCollideAny(inst, true, nil)
         setAnchoredAny(inst, true)
@@ -888,16 +1008,17 @@ return function(C, R, UI)
         return out
     end
 
-    local function processNewCandidates(cands, preSet, maxCount)
+    local function processNewCandidates(cands, preSet, maxCount, op)
         local didAny = 0
         for i = 1, #cands do
+            if not operationValid(op) then break end
             local inst = cands[i]
             if inst and inst.Parent and (not isChestInst(inst)) then
                 local k = itemKey(inst)
                 if not (preSet and preSet[k]) then
                     local did = false
                     if not CapturedSet[inst] then
-                        if captureInst(inst) then
+                        if captureInst(inst, op) then
                             did = true
                         end
                     end
@@ -912,7 +1033,7 @@ return function(C, R, UI)
         return didAny
     end
 
-    local function processRaycastNewLoot(chest, preSet, maxCount)
+    local function processRaycastNewLoot(chest, preSet, maxCount, op)
         local cands = lootRaycastCandidates(chest)
 
         local wall = forwardWallRaycastCandidates(chest)
@@ -931,130 +1052,90 @@ return function(C, R, UI)
             end
         end
 
-        return processNewCandidates(cands, preSet, maxCount)
+        return processNewCandidates(cands, preSet, maxCount, op)
     end
 
-    local function processNewSinceSnapshot(pos, rad, preSet, maxCount)
+    local function processNewSinceSnapshot(pos, rad, preSet, maxCount, op)
         local cands = getCandidatesNear(pos, rad)
-        return processNewCandidates(cands, preSet, maxCount)
+        return processNewCandidates(cands, preSet, maxCount, op)
     end
 
-    local function openChestOnce(chest)
-        if not (chest and chest.Parent) then return false end
-        if EXCLUDE_NAMES[chest.Name] or isSnowChestName(chest.Name) or isHalloweenChestName(chest.Name) then
-            pcall(function() chest:SetAttribute(UID_OPEN_KEY, true) end)
-            return false
+    -- The attempt survives character replacement independently of the unopened
+    -- chest list: native opening may remove that chest from tracking immediately.
+    local function openChestOnce(attempt, op)
+        if not operationValid(op) then return false end
+        local chest = attempt.chest
+        local pos = modelWorldPos(chest) or attempt.pos
+        if not pos then return false end
+        attempt.pos = pos
+        local preSet = attempt.preSet
+        if not preSet then
+            local snapRad = math.max(math.max(tonumber(C.State.ChestCaptureRadius) or 22.0, tonumber(C.State.ChestSpawnRadius) or 10.0) + 16.0, 18.0)
+            preSet = snapshotNearChest(pos, snapRad)
+            attempt.preSet = preSet
         end
 
-        local pos = modelWorldPos(chest)
-        if not pos then
-            pcall(function() chest:SetAttribute(UID_OPEN_KEY, true) end)
-            return false
+        if not attempt.opened then
+            if not (chest and chest.Parent) then return false end
+            if chestOpened(chest) then
+                attempt.opened = true
+            else
+                local prompt = findChestPromptPreferred(chest)
+                if not prompt then
+                    if attempt.triggered then attempt.opened = true else return false end
+                else
+                    -- The saved snapshot survives a death while the prompt
+                    -- request or its confirmation is in progress.
+                    if not triggerPrompt(prompt, op) then return false end
+                    attempt.triggered = true
+                end
+            end
         end
 
-        local snapRad = math.max(math.max(tonumber(C.State.ChestCaptureRadius) or 22.0, tonumber(C.State.ChestSpawnRadius) or 10.0) + 16.0, 18.0)
-        local preSet = snapshotNearChest(pos, snapRad)
-
-        local prompt = findChestPromptPreferred(chest)
-        if not prompt then
-            return false
-        end
-
-        local okTrig = triggerPrompt(prompt)
-        if not okTrig then
-            return false
-        end
-
-        local opened = false
         local gotAny = false
-
-        local confirmTimeout = math.max(CHEST_OPEN_CONFIRM_TIMEOUT_SECONDS, 0.5)
         local spawnRadius = math.max(tonumber(C.State.ChestSpawnRadius) or 10.0, 2.0)
         local captureRadius = math.max(tonumber(C.State.ChestCaptureRadius) or 22.0, spawnRadius + 12.0)
-        local captureWindowMin = math.max(CHEST_COLLECT_WINDOW_SECONDS, 0.05)
-        local captureWindowMax = math.max(CHEST_MAX_COLLECT_WINDOW_SECONDS, captureWindowMin)
-
-        local t0 = os.clock()
-        local tConfirmEnd = t0 + confirmTimeout
-
-        while alive and chest and chest.Parent and os.clock() <= tConfirmEnd do
-            local chestPos = modelWorldPos(chest)
-            if chestPos then
-                local cap = processNewSinceSnapshot(chestPos, captureRadius, preSet, CHEST_CAPTURE_MAX_PER_POLL)
-                if cap > 0 then
-                    gotAny = true
-                    opened = true
-                    break
-                end
-            end
-
-            local rayCap = processRaycastNewLoot(chest, preSet, CHEST_CAPTURE_MAX_PER_POLL)
-            if rayCap > 0 then
+        local tConfirmEnd = os.clock() + math.max(CHEST_OPEN_CONFIRM_TIMEOUT_SECONDS, 0.5)
+        while not attempt.opened and operationValid(op) and os.clock() <= tConfirmEnd do
+            local cap = processNewSinceSnapshot(pos, captureRadius, preSet, CHEST_CAPTURE_MAX_PER_POLL, op)
+            if cap > 0 then attempt.opened = true gotAny = true end
+            if not operationValid(op) then return false end
+            local rayCap = processRaycastNewLoot(chest, preSet, CHEST_CAPTURE_MAX_PER_POLL, op)
+            if rayCap > 0 then attempt.opened = true gotAny = true end
+            if not operationValid(op) then return false end
+            if cap > 0 or rayCap > 0 then
                 gotAny = true
-                opened = true
-                break
+                attempt.opened = true
+            elseif chestOpened(chest) or not findChestPromptPreferred(chest) then
+                attempt.opened = true
+            elseif not waitOperation(op, CHEST_CONFIRM_POLL_INTERVAL) then
+                return false
             end
-
-            if chestOpened(chest) then
-                opened = true
-                break
-            end
-
-            local p = findChestPromptPreferred(chest)
-            if not (p and p.Parent) then
-                opened = true
-                break
-            end
-
-            local dt = os.clock() - t0
-            local waitT = (dt <= CHEST_FAST_POLL_DURATION) and CHEST_FAST_POLL_INTERVAL or CHEST_CONFIRM_POLL_INTERVAL
-            task.wait(waitT)
         end
-
-        if not opened then
-            return false
-        end
+        if not operationValid(op) or not attempt.opened then return false end
 
         local tOpen = os.clock()
-        local tMinEnd = tOpen + captureWindowMin
-        local tMaxEnd = tOpen + captureWindowMax
+        local tMinEnd = tOpen + math.max(CHEST_COLLECT_WINDOW_SECONDS, 0.05)
+        local tMaxEnd = tOpen + math.max(CHEST_MAX_COLLECT_WINDOW_SECONDS, CHEST_COLLECT_WINDOW_SECONDS)
         local lastNewAt = tOpen
-
-        while alive and chest and chest.Parent and os.clock() <= tMaxEnd do
-            local chestPos = modelWorldPos(chest)
-            if chestPos then
-                local cap = processNewSinceSnapshot(chestPos, captureRadius, preSet, CHEST_CAPTURE_MAX_PER_POLL)
-                if cap > 0 then
-                    gotAny = true
-                    lastNewAt = os.clock()
-                end
-            end
-
-            local rayCap = processRaycastNewLoot(chest, preSet, CHEST_CAPTURE_MAX_PER_POLL)
-            if rayCap > 0 then
+        while operationValid(op) and os.clock() <= tMaxEnd do
+            local cap = processNewSinceSnapshot(pos, captureRadius, preSet, CHEST_CAPTURE_MAX_PER_POLL, op)
+            if not operationValid(op) then return false end
+            local rayCap = processRaycastNewLoot(chest, preSet, CHEST_CAPTURE_MAX_PER_POLL, op)
+            if not operationValid(op) then return false end
+            if cap > 0 or rayCap > 0 then
                 gotAny = true
                 lastNewAt = os.clock()
             end
-
             local now = os.clock()
-            if now >= tMinEnd and (now - lastNewAt) >= CHEST_QUIET_GRACE_SECONDS then
-                break
-            end
-
-            local dt = now - tOpen
-            local waitT = (dt <= CHEST_FAST_POLL_DURATION) and CHEST_FAST_POLL_INTERVAL or CHEST_COLLECT_POLL_INTERVAL
-            task.wait(waitT)
+            if now >= tMinEnd and (now - lastNewAt) >= CHEST_QUIET_GRACE_SECONDS then break end
+            local waitT = (now - tOpen <= CHEST_FAST_POLL_DURATION) and CHEST_FAST_POLL_INTERVAL or CHEST_COLLECT_POLL_INTERVAL
+            if not waitOperation(op, waitT) then return false end
         end
-
-        local chestPos = modelWorldPos(chest)
-        if chestPos then
-            local cap = processNewSinceSnapshot(chestPos, captureRadius, preSet, CHEST_CAPTURE_MAX_PER_POLL)
-            if cap > 0 then gotAny = true end
+        if not operationValid(op) then return false end
+        if chest and chest.Parent then
+            pcall(function() chest:SetAttribute(UID_OPEN_KEY, true) end)
         end
-        local rayCapFinal = processRaycastNewLoot(chest, preSet, CHEST_CAPTURE_MAX_PER_POLL)
-        if rayCapFinal > 0 then gotAny = true end
-
-        pcall(function() chest:SetAttribute(UID_OPEN_KEY, true) end)
         return true, gotAny
     end
 
@@ -1067,8 +1148,6 @@ return function(C, R, UI)
 
     local Tracked = {}
     local TrackedSet = {}
-    local trackOn = false
-    local runOn = false
     local trackLoop = nil
     local runner = nil
     local currentRunChest = nil
@@ -1150,6 +1229,7 @@ return function(C, R, UI)
     end
 
     local function stopTracking()
+        runEpoch += 1
         trackOn = false
         runOn = false
         clearTracked()
@@ -1261,11 +1341,17 @@ return function(C, R, UI)
     local function skipActiveOrClosestChest()
         if not (alive and runOn and trackOn) then return false end
 
-        local active = currentRunChest
-        if active and active.Parent then
-            pcall(function() active:SetAttribute(UID_OPEN_KEY, true) end)
-            attemptedAt[active] = os.clock()
-            removeTrackedChest(active)
+        local active = currentRunChest or (pendingAttempt and pendingAttempt.chest)
+        if active or pendingAttempt then
+            runEpoch += 1
+            pendingAttempt = nil
+            if active then
+                if active.Parent then
+                    pcall(function() active:SetAttribute(UID_OPEN_KEY, true) end)
+                end
+                attemptedAt[active] = os.clock()
+                removeTrackedChest(active)
+            end
             currentRunChest = nil
             if #Tracked == 0 then
                 if AUTO_STOP_IF_EMPTY_SECONDS and AUTO_STOP_IF_EMPTY_SECONDS > 0 then
@@ -1309,6 +1395,8 @@ return function(C, R, UI)
         pcall(function() best:SetAttribute(UID_OPEN_KEY, true) end)
         attemptedAt[best] = os.clock()
         removeTrackedChest(best)
+        runEpoch += 1
+        pendingAttempt = nil
         currentRunChest = nil
         return true
     end
@@ -1323,24 +1411,27 @@ return function(C, R, UI)
     wireSkipButton()
 
     local function startRun()
-        if runOn then return end
-        if not trackOn then return end
+        if runOn or not trackOn then return end
         runOn = true
+        runEpoch += 1
         C.State.Toggles.ChestRun = true
         setSkipGuiVisible(true)
-        currentRunChest = nil
         emptySince = 0
         if runner then return end
 
-        runner = task.spawn(function()
+        -- Claim the worker before task.spawn can yield or complete synchronously.
+        runner = true
+        task.spawn(function()
             while alive and trackOn and runOn do
-                local root = hrp()
-                if not root then
-                    task.wait(0.25)
+                local op = newOperation()
+                if not op then
+                    emptySince = 0
+                    task.wait(0.10)
                     continue
                 end
+                if #CapturedList > 0 then ensureHoverOn() end
 
-                if #Tracked == 0 then
+                if not pendingAttempt and #Tracked == 0 then
                     if AUTO_STOP_IF_EMPTY_SECONDS and AUTO_STOP_IF_EMPTY_SECONDS > 0 then
                         if emptySince == 0 then emptySince = os.clock() end
                         if (os.clock() - emptySince) >= AUTO_STOP_IF_EMPTY_SECONDS then
@@ -1351,39 +1442,61 @@ return function(C, R, UI)
                             break
                         end
                     end
-                    task.wait(0.30)
+                    waitOperation(op, 0.30)
                     continue
                 end
-
                 emptySince = 0
 
-                local chest = nextChestFromTracked()
-                if not chest then
-                    task.wait(0.25)
-                    continue
+                if not pendingAttempt then
+                    local chest = nextChestFromTracked()
+                    if not chest then waitOperation(op, 0.25) continue end
+                    pendingAttempt = { chest = chest, pos = modelWorldPos(chest) }
+                    attemptedAt[chest] = os.clock()
                 end
-
+                local attempt = pendingAttempt
+                local chest = attempt.chest
                 currentRunChest = chest
-                attemptedAt[chest] = os.clock()
-
-                local okTp = teleportNearChest(chest)
-                if not okTp then
-                    task.wait(0.20)
-                    continue
+                local okTp
+                if chest and chest.Parent then
+                    okTp = teleportNearChest(chest)
+                elseif attempt.pos then
+                    okTp = teleportToCF(CFrame.new(attempt.pos + Vector3.new(0, STAND_UP, 0)))
+                    -- A streamed-out unopened chest must be resolved again before
+                    -- prompting. An opened chest can finish collecting by position.
+                    if not attempt.opened then
+                        local deadline = os.clock() + 3
+                        while operationValid(op) and os.clock() < deadline do
+                            for _, m in ipairs(collectChestsSnapshot()) do
+                                local p = modelWorldPos(m)
+                                if p and (p - attempt.pos).Magnitude < 4 then
+                                    attempt.chest = m
+                                    chest = m
+                                    break
+                                end
+                            end
+                            if chest and chest.Parent then break end
+                            if not waitOperation(op, 0.15) then break end
+                        end
+                    end
                 end
+                if not operationValid(op) then continue end
+                if not okTp then waitOperation(op, 0.20) continue end
 
-                local waitBeforeOpen = tonumber(C.State.ChestWaitAfterTeleportBeforeOpen) or CHEST_WAIT_AFTER_TELEPORT_BEFORE_OPEN
-                if waitBeforeOpen > 0 then task.wait(waitBeforeOpen) end
+                local settle = tonumber(C.State.ChestWaitAfterTeleportBeforeOpen) or CHEST_WAIT_AFTER_TELEPORT_BEFORE_OPEN
+                if not waitOperation(op, settle) then continue end
+                local completed = openChestOnce(attempt, op)
+                if not operationValid(op) then continue end
 
-                local okOpen = openChestOnce(chest)
-                if okOpen then
-                    removeTrackedChest(chest)
+                if completed then
+                    removeTrackedChest(attempt.chest)
+                    if pendingAttempt == attempt then pendingAttempt = nil end
                     currentRunChest = nil
-                    local postDelay = tonumber(C.State.ChestDelayAfterCollectionBeforeNext) or CHEST_DELAY_AFTER_COLLECTION_BEFORE_NEXT
-                    if postDelay > 0 then task.wait(postDelay) end
+                    waitOperation(op, tonumber(C.State.ChestDelayAfterCollectionBeforeNext) or CHEST_DELAY_AFTER_COLLECTION_BEFORE_NEXT)
                 else
-                    local retryWait = tonumber(C.State.ChestRetryWaitSeconds) or CHEST_RETRY_WAIT_SECONDS
-                    if retryWait > 0 then task.wait(retryWait) end
+                    -- Only interrupted work retains the original snapshot.
+                    -- Ordinary failures remain eligible for the normal retry queue.
+                    if pendingAttempt == attempt then pendingAttempt = nil end
+                    waitOperation(op, tonumber(C.State.ChestRetryWaitSeconds) or CHEST_RETRY_WAIT_SECONDS)
                 end
             end
             runner = nil
@@ -1392,6 +1505,7 @@ return function(C, R, UI)
     end
 
     local function stopRun()
+        runEpoch += 1
         runOn = false
         C.State.Toggles.ChestRun = false
         setSkipGuiVisible(false)
@@ -1439,10 +1553,13 @@ return function(C, R, UI)
         end
     })
 
-    bind(lp.CharacterAdded:Connect(function()
-        task.wait(0.25)
+    bind(lp.CharacterAdded:Connect(function(ch)
+        while alive and lp.Character == ch and not invalidCharacters[ch] and not hrp() do
+            task.wait(0.10)
+        end
+        if not alive or lp.Character ~= ch or not hrp() then return end
         refreshOverlapFilter()
-        if #CapturedList > 0 then
+        if #CapturedList > 0 and hrp() then
             ensureHoverOn()
         else
             ensureHoverOff()
@@ -1457,6 +1574,9 @@ return function(C, R, UI)
     local api = {}
     function api.Destroy()
         alive = false
+        characterEpoch += 1
+        disconnectCharacter()
+        pendingAttempt = nil
         stopRun()
         stopTracking()
         releaseAllCaptured()
