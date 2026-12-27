@@ -20,6 +20,7 @@ local URLS = {
     Bring    = BASE .. "bring.lua",
     Combat   = BASE .. "combat.lua",
     Player   = BASE .. "player.lua",
+    Evasive  = BASE .. "evasive.lua",
     ChestRun = BASE .. "chestRun.lua",
     Special = BASE .. "special.lua",
 }
@@ -275,6 +276,7 @@ local modules = {
     { name = "Combat",   url = URLS.Combat   },
     { name = "Bring",    url = URLS.Bring    },
     { name = "Player",   url = URLS.Player   },
+    { name = "Evasive",  url = URLS.Evasive  },
     { name = "Auto",     url = URLS.Auto     },
     { name = "AutoFish", url = URLS.AutoFish },
     { name = "ChestRun", url = URLS.ChestRun },

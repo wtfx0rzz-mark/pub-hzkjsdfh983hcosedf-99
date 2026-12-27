@@ -89,6 +89,7 @@ return function(C, R, UI)
 
     local bodyGyro, bodyVelocity
     local flyRenderConn, flyCharConn
+    local flyMovementSuspended = false
     local speedConn
 
     local noclipAddedConn, noclipCharConn, noclipTimerConn
@@ -144,11 +145,22 @@ return function(C, R, UI)
 
         FLYING = true
         cacheControlModule()
-        ensureBodyMovers(root)
+        if not C.State.EvasiveMovementActive then ensureBodyMovers(root) end
 
         disconnectConn(flyRenderConn); flyRenderConn = nil
         flyRenderConn = RunService.RenderStepped:Connect(function()
             if not FLYING then return end
+            if C.State.EvasiveMovementActive then
+                if not flyMovementSuspended then
+                    flyMovementSuspended = true
+                    clearInstance(bodyVelocity); bodyVelocity = nil
+                    clearInstance(bodyGyro); bodyGyro = nil
+                    local h = humanoid()
+                    if h then h.PlatformStand = false end
+                end
+                return
+            end
+            flyMovementSuspended = false
             local r = hrp()
             local h = humanoid()
             local cam = workspace.CurrentCamera
@@ -178,6 +190,7 @@ return function(C, R, UI)
     end
 
     local function stopMobileFly()
+        flyMovementSuspended = false
         FLYING = false
         disconnectConn(flyRenderConn); flyRenderConn = nil
         local hum = humanoid()
@@ -878,8 +891,26 @@ return function(C, R, UI)
         return body:FindFirstChildWhichIsA("ProximityPrompt", true)
     end
 
-    local function triggerPrompt(prompt)
-        if not (prompt and prompt.Parent) then return false end
+    local function reviveMovementToken()
+        return { character = lp.Character, epoch = C.State.EvasiveMovementEpoch or 0 }
+    end
+
+    local function reviveMovementAllowed(token)
+        return not C.State.EvasiveMovementActive and token
+            and token.character == lp.Character
+            and token.epoch == (C.State.EvasiveMovementEpoch or 0)
+    end
+
+    local function reviveWait(token, seconds)
+        local deadline = os.clock() + seconds
+        while reviveMovementAllowed(token) and os.clock() < deadline do
+            task.wait(math.min(0.05, deadline - os.clock()))
+        end
+        return reviveMovementAllowed(token)
+    end
+
+    local function triggerPrompt(prompt, movement)
+        if not reviveMovementAllowed(movement) or not (prompt and prompt.Parent) then return false end
         pcall(function() prompt.Enabled = true end)
         pcall(function() prompt.RequiresLineOfSight = false end)
         pcall(function()
@@ -891,7 +922,8 @@ return function(C, R, UI)
         local ok = pcall(function()
             PPS:TriggerPrompt(prompt)
         end)
-        if ok then return true end
+        if ok then return reviveMovementAllowed(movement) end
+        if not reviveMovementAllowed(movement) then return false end
 
         local hd = 0.08
         pcall(function()
@@ -902,15 +934,16 @@ return function(C, R, UI)
 
         local ok2 = pcall(function()
             prompt:InputHoldBegin()
-            task.wait(hd)
+            reviveWait(movement, hd)
             prompt:InputHoldEnd()
         end)
-        return ok2
+        return ok2 and reviveMovementAllowed(movement)
     end
 
-    local function teleportToCF(cf)
+    local function teleportToCF(cf, movement)
+        if not reviveMovementAllowed(movement) then return false end
         local root = hrp()
-        if not root then return false end
+        if not root or not reviveMovementAllowed(movement) then return false end
         local ch = lp.Character
         if ch and ch.Parent then pcall(function() ch:PivotTo(cf) end) end
         local ok = pcall(function() root.CFrame = cf end)
@@ -918,7 +951,8 @@ return function(C, R, UI)
         return ok
     end
 
-    local function teleportNearBody(body)
+    local function teleportNearBody(body, movement)
+        if not reviveMovementAllowed(movement) then return false end
         local root = hrp()
         local bp = mainPart(body)
         if not (root and bp) then return false end
@@ -936,7 +970,7 @@ return function(C, R, UI)
         local g = groundBelow(standPos)
         standPos = Vector3.new(standPos.X, g.Y + AR_STAND_UP, standPos.Z)
 
-        return teleportToCF(CFrame.new(standPos, bodyPos))
+        return teleportToCF(CFrame.new(standPos, bodyPos), movement)
     end
 
     local function collectDownedQueue()
@@ -978,15 +1012,18 @@ return function(C, R, UI)
         return out
     end
 
-    local function tryReviveOne(plr, body, startCF)
-        if not (plr and body and startCF) then return false end
+    local function tryReviveOne(plr, body, startCF, movement)
+        movement = movement or reviveMovementToken()
+        if not reviveMovementAllowed(movement) or not (plr and body and startCF) then return false end
         if AR_InProgress[plr.UserId] then return false end
         AR_InProgress[plr.UserId] = true
 
         local ok = false
 
         local function finally()
-            pcall(function() teleportToCF(startCF) end)
+            if reviveMovementAllowed(movement) then
+                pcall(function() teleportToCF(startCF, movement) end)
+            end
             AR_InProgress[plr.UserId] = nil
         end
 
@@ -1002,25 +1039,25 @@ return function(C, R, UI)
                 if not (body and body.Parent) then break end
                 if bodyGoneForPlayer(plr, body) then ok = true break end
 
-                teleportNearBody(body)
-                task.wait(0.06)
-                triggerPrompt(prompt)
+                if not teleportNearBody(body, movement) then return end
+                if not reviveWait(movement, 0.06) then return end
+                if not triggerPrompt(prompt, movement) then return end
 
                 local t0 = os.clock()
                 while os.clock() - t0 < AR_CONFIRM_WAIT do
                     if bodyGoneForPlayer(plr, body) then ok = true break end
-                    task.wait(AR_CONFIRM_STEP)
+                    if not reviveWait(movement, AR_CONFIRM_STEP) then return end
                 end
                 if ok then break end
 
-                task.wait(0.18)
+                if not reviveWait(movement, 0.18) then return end
                 prompt = findRevivePrompt(body) or prompt
             end
 
             if ok then
                 local stayUntil = os.clock() + AR_STAY_SEC
                 while os.clock() < stayUntil do
-                    task.wait(0.2)
+                    if not reviveWait(movement, 0.2) then return end
                 end
 
                 if not bodyGoneForPlayer(plr, body) then
@@ -1029,15 +1066,15 @@ return function(C, R, UI)
                         extra += 1
                         if bodyGoneForPlayer(plr, body) then break end
                         prompt = findRevivePrompt(body) or prompt
-                        if prompt then triggerPrompt(prompt) end
+                        if prompt and not triggerPrompt(prompt, movement) then return end
 
                         local t1 = os.clock()
                         while os.clock() - t1 < AR_CONFIRM_WAIT do
                             if bodyGoneForPlayer(plr, body) then break end
-                            task.wait(AR_CONFIRM_STEP)
+                            if not reviveWait(movement, AR_CONFIRM_STEP) then return end
                         end
                         if bodyGoneForPlayer(plr, body) then break end
-                        task.wait(0.15)
+                        if not reviveWait(movement, 0.15) then return end
                     end
                     ok = bodyGoneForPlayer(plr, body)
                 end
@@ -1045,26 +1082,28 @@ return function(C, R, UI)
         end, debug.traceback)
 
         finally()
-        return success and ok
+        return success and ok and reviveMovementAllowed(movement)
     end
 
     local function runRevivePass()
-        if AR_Busy then return end
+        local movement = reviveMovementToken()
+        if AR_Busy or not reviveMovementAllowed(movement) then return end
         if not recomputeHealingAvailable() then return end
 
         local root = hrp()
-        if not root then return end
+        if not root or not reviveMovementAllowed(movement) then return end
 
         AR_Busy = true
         local startCF = root.CFrame
 
         local queue = collectDownedQueue()
         for _,it in ipairs(queue) do
-            if not recomputeHealingAvailable() then break end
+            if not reviveMovementAllowed(movement) or not recomputeHealingAvailable() then break end
             if it and it.plr and it.body and it.body.Parent then
-                tryReviveOne(it.plr, it.body, startCF)
-                task.wait(0.08)
+                tryReviveOne(it.plr, it.body, startCF, movement)
+                if not reviveWait(movement, 0.08) then break end
                 local r2 = hrp()
+                if not reviveMovementAllowed(movement) then break end
                 if r2 then startCF = r2.CFrame end
             end
         end
@@ -1079,7 +1118,7 @@ return function(C, R, UI)
         BAG.__arThread = task.spawn(function()
             while AR_Running do
                 task.wait(AR_SCAN_INTERVAL)
-                if not (AR_Running and AR_Enable) then continue end
+                if not (AR_Running and AR_Enable) or C.State.EvasiveMovementActive then continue end
                 if AR_Busy then continue end
                 if not recomputeHealingAvailable() then continue end
                 local q = collectDownedQueue()

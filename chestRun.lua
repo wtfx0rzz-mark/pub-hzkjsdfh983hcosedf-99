@@ -63,14 +63,18 @@ return function(C, R, UI)
     end
 
     local function newOperation()
-        if not (alive and runOn and trackOn and hrp()) then return nil end
-        return { character = lp.Character, characterEpoch = characterEpoch, runEpoch = runEpoch }
+        if C.State.EvasiveMovementActive or not (alive and runOn and trackOn and hrp()) then return nil end
+        return {
+            character = lp.Character, characterEpoch = characterEpoch, runEpoch = runEpoch,
+            movementEpoch = C.State.EvasiveMovementEpoch or 0,
+        }
     end
 
     local function operationValid(op)
-        return op ~= nil and alive and runOn and trackOn
+        return op ~= nil and alive and runOn and trackOn and not C.State.EvasiveMovementActive
             and op.character == lp.Character
             and op.characterEpoch == characterEpoch and op.runEpoch == runEpoch
+            and op.movementEpoch == (C.State.EvasiveMovementEpoch or 0)
             and hrp() ~= nil
     end
 
@@ -357,6 +361,7 @@ return function(C, R, UI)
     end
 
     local function teleportToCF(cf)
+        if C.State.EvasiveMovementActive then return false end
         local root = hrp()
         if not root then return false end
         local ch = lp.Character

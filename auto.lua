@@ -15,6 +15,18 @@ return function(C, R, UI)
         local tab  = Tabs.Auto
         if not tab then return end
 
+        local function movementToken()
+            local state = C and C.State
+            return { character = lp.Character, epoch = state and state.EvasiveMovementEpoch or 0 }
+        end
+
+        local function movementAllowed(token)
+            local state = C and C.State
+            return not (state and state.EvasiveMovementActive)
+                and (not token or (token.character == lp.Character
+                    and token.epoch == (state and state.EvasiveMovementEpoch or 0)))
+        end
+
         local function hrp()
             local ch = lp.Character or lp.CharacterAdded:Wait()
             return ch and ch:FindFirstChild("HumanoidRootPart")
@@ -53,14 +65,15 @@ return function(C, R, UI)
         local SAFE_DROP_UP      = 4.0
 
         local STREAM_TIMEOUT = 6.0
-        local function requestStreamAt(pos, timeout)
+        local function requestStreamAt(pos, timeout, movement)
+            if movement and not movementAllowed(movement) then return false end
             local p = typeof(pos) == "CFrame" and pos.Position or pos
             local ok = pcall(function()
                 WS:RequestStreamAroundAsync(p, timeout or STREAM_TIMEOUT)
             end)
             return ok
         end
-        local function prefetchRing(cf, r)
+        local function prefetchRing(cf, r, movement)
             local base = typeof(cf) == "CFrame" and cf.Position or cf
             r = r or 80
             local o = {
@@ -70,11 +83,15 @@ return function(C, R, UI)
                 Vector3.new( r,0, r), Vector3.new( r,0,-r),
                 Vector3.new(-r,0, r), Vector3.new(-r,0,-r),
             }
-            for i = 1, #o do requestStreamAt(base + o[i]) end
+            for i = 1, #o do
+                if movement and not movementAllowed(movement) then return end
+                requestStreamAt(base + o[i], nil, movement)
+            end
         end
-        local function waitGameplayResumed(timeout)
+        local function waitGameplayResumed(timeout, movement)
             local t0 = os.clock()
             while lp and lp.GameplayPaused do
+                if movement and not movementAllowed(movement) then return end
                 if os.clock() - t0 > (timeout or STREAM_TIMEOUT) then break end
                 Run.Heartbeat:Wait()
             end
@@ -120,62 +137,66 @@ return function(C, R, UI)
         local ROLLBACK_IDLE_S = 30
         local MIN_MOVE_DIST = 2.0
 
-        local function startRollbackWatch(afterCF)
+        local function startRollbackWatch(afterCF, movement)
+            movement = movement or movementToken()
+            if not movementAllowed(movement) then return end
             if rollbackThread then task.cancel(rollbackThread) end
             rollbackCF = afterCF
             local startRoot = hrp()
+            if not movementAllowed(movement) then return end
             local startPos = startRoot and startRoot.Position or nil
             local startTime = os.clock()
             rollbackThread = task.spawn(function()
                 local moved = false
                 while os.clock() - startTime < ROLLBACK_IDLE_S do
+                    if not movementAllowed(movement) then return end
                     local h = hum()
                     local r = hrp()
+                    if not movementAllowed(movement) then return end
                     if r and startPos and (r.Position - startPos).Magnitude >= MIN_MOVE_DIST then
-                        moved = true
-                        break
+                        moved = true; break
                     end
-                    if h and h.MoveDirection.Magnitude > 0.05 then
-                        moved = true
-                        break
-                    end
-                    if not lp or lp.GameplayPaused then
-                        moved = true
-                        break
-                    end
+                    if h and h.MoveDirection.Magnitude > 0.05 then moved = true; break end
+                    if not lp or lp.GameplayPaused then moved = true; break end
                     Run.Heartbeat:Wait()
                 end
+                if not movementAllowed(movement) then return end
                 if (not moved) and rollbackCF then
                     local root = hrp()
-                    if root then
-                        local cf = rollbackCF
-                        local snap = snapshotCollide()
-                        setCollideAll(false)
-                        prefetchRing(cf)
-                        requestStreamAt(cf)
-                        waitGameplayResumed(1.0)
-                        pcall(function()
-                            local ch = lp.Character
-                            if ch and ch.PrimaryPart then ch.PrimaryPart.CFrame = cf end
-                        end)
-                        pcall(function() root.CFrame = cf end)
-                        zeroAssembly(root)
-                        setCollideAll(true, snap)
-                        waitGameplayResumed(1.0)
-                    end
+                    if not root or not movementAllowed(movement) then return end
+                    local cf = rollbackCF
+                    -- Stream before disabling collision so cancellation never
+                    -- strands a yielded rollback with collision disabled.
+                    prefetchRing(cf, nil, movement)
+                    requestStreamAt(cf, nil, movement)
+                    waitGameplayResumed(1.0, movement)
+                    if not movementAllowed(movement) then return end
+                    local snap = snapshotCollide()
+                    setCollideAll(false)
+                    pcall(function()
+                        local ch = lp.Character
+                        if ch and ch.PrimaryPart then ch.PrimaryPart.CFrame = cf end
+                    end)
+                    pcall(function() root.CFrame = cf end)
+                    zeroAssembly(root)
+                    setCollideAll(true, snap)
+                    waitGameplayResumed(1.0, movement)
                 end
             end)
         end
 
-        local function teleportSticky(cf, dropMode)
+        local function teleportSticky(cf, dropMode, movement)
+            movement = movement or movementToken()
+            if not movementAllowed(movement) then return false end
             local root = hrp()
-            if not root then return end
+            if not root or not movementAllowed(movement) then return false end
             local ch = lp.Character
             local targetCF = cf + Vector3.new(0, TELEPORT_UP_NUDGE, 0)
 
-            prefetchRing(targetCF)
-            requestStreamAt(targetCF)
-            waitGameplayResumed(1.0)
+            prefetchRing(targetCF, nil, movement)
+            requestStreamAt(targetCF, nil, movement)
+            waitGameplayResumed(1.0, movement)
+            if not movementAllowed(movement) then return false end
 
             local hadNoclip = isNoclipNow()
             local snap
@@ -183,49 +204,57 @@ return function(C, R, UI)
                 snap = snapshotCollide()
                 setCollideAll(false)
             end
-
-            if ch then pcall(function() ch:PivotTo(targetCF) end) end
-            pcall(function() root.CFrame = targetCF end)
-            if STICK_CLEAR_VEL then zeroAssembly(root) end
+            local function restoreCollision()
+                if not hadNoclip then setCollideAll(true, snap) end
+            end
+            local function applyTarget()
+                if not movementAllowed(movement) then return false end
+                if ch then pcall(function() ch:PivotTo(targetCF) end) end
+                pcall(function() root.CFrame = targetCF end)
+                if STICK_CLEAR_VEL then zeroAssembly(root) end
+                return true
+            end
+            if not applyTarget() then restoreCollision() return false end
 
             if dropMode then
-                if not hadNoclip then setCollideAll(true, snap) end
-                waitGameplayResumed(1.0)
-                startRollbackWatch(targetCF)
-                return
+                restoreCollision()
+                waitGameplayResumed(1.0, movement)
+                if not movementAllowed(movement) then return false end
+                startRollbackWatch(targetCF, movement)
+                return true
             end
 
             local t0 = os.clock()
             while (os.clock() - t0) < STICK_DURATION do
-                if ch then pcall(function() ch:PivotTo(targetCF) end) end
-                pcall(function() root.CFrame = targetCF end)
-                if STICK_CLEAR_VEL then zeroAssembly(root) end
+                if not applyTarget() then restoreCollision() return false end
                 Run.Heartbeat:Wait()
             end
             for _ = 1, STICK_EXTRA_FR do
-                if ch then pcall(function() ch:PivotTo(targetCF) end) end
-                pcall(function() root.CFrame = targetCF end)
-                if STICK_CLEAR_VEL then zeroAssembly(root) end
+                if not applyTarget() then restoreCollision() return false end
                 Run.Heartbeat:Wait()
             end
-
-            if not hadNoclip then setCollideAll(true, snap) end
+            restoreCollision()
+            if not movementAllowed(movement) then return false end
             if STICK_CLEAR_VEL then zeroAssembly(root) end
-            waitGameplayResumed(1.0)
-            startRollbackWatch(targetCF)
+            waitGameplayResumed(1.0, movement)
+            if not movementAllowed(movement) then return false end
+            startRollbackWatch(targetCF, movement)
+            return true
         end
 
-        local function waitUntilGroundedOrMoving(timeout)
+        local function waitUntilGroundedOrMoving(timeout, movement)
             local h = hum()
             local t0 = os.clock()
             local groundedFrames = 0
             while os.clock() - t0 < (timeout or 3) do
+                if movement and not movementAllowed(movement) then return false end
                 if h then
                     local grounded = (h.FloorMaterial ~= Enum.Material.Air)
                     if grounded then groundedFrames += 1 else groundedFrames = 0 end
                     if groundedFrames >= 5 then
                         local t1 = os.clock()
                         while os.clock() - t1 < 0.35 do
+                            if movement and not movementAllowed(movement) then return false end
                             if h.MoveDirection.Magnitude > 0.05 then return true end
                             Run.Heartbeat:Wait()
                         end
@@ -238,14 +267,17 @@ return function(C, R, UI)
         end
 
         local function teleportWithDive(targetCF)
-            if not targetCF then return end
+            local movement = movementToken()
+            if not targetCF or not movementAllowed(movement) then return end
             local upCF = targetCF + Vector3.new(0, SAFE_DROP_UP, 0)
-            prefetchRing(upCF)
-            requestStreamAt(upCF)
-            waitGameplayResumed(1.0)
-            teleportSticky(upCF, true)
-            waitUntilGroundedOrMoving(3)
-            waitGameplayResumed(1.0)
+            prefetchRing(upCF, nil, movement)
+            requestStreamAt(upCF, nil, movement)
+            waitGameplayResumed(1.0, movement)
+            if not movementAllowed(movement) then return end
+            if not teleportSticky(upCF, true, movement) then return end
+            waitUntilGroundedOrMoving(3, movement)
+            if not movementAllowed(movement) then return end
+            waitGameplayResumed(1.0, movement)
         end
 
         local function fireCenterPart(fire)

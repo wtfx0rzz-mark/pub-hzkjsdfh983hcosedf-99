@@ -122,6 +122,10 @@ local function newHarness()
     function h.token() return newOperation() end
     function h.valid(token) return operationValid(token) end
     function h.destroy() alive=false runEpoch+=1 end
+    function h.evasion(value)
+        C.State.EvasiveMovementActive=value
+        C.State.EvasiveMovementEpoch=(C.State.EvasiveMovementEpoch or 0)+1
+    end
     return h
 end
 
@@ -229,7 +233,26 @@ do
     assert(h.metrics.prompts==1 and h.metrics.removed==1,
         "Interrupted confirmed collection retriggered instead of resuming by position")
 end
-print("PASS: 11 standalone death/recovery scenarios against actual lifecycle, opening, runner, skip, and tracking source")
+do
+    local h=newHarness()
+    h.start(); h.scheduler.runFor(.1)
+    h.evasion(true); h.scheduler.runFor(.5)
+    assert(h.pending() and h.metrics.prompts==0, "Evasion did not pause pending chest")
+    h.evasion(false); h.scheduler.runFor(2)
+    assert(h.metrics.prompts==1 and h.metrics.removed==1, "Evasion release lost pending chest")
+end
+do
+    local h=newHarness()
+    h.start(); h.scheduler.runFor(.1)
+    local op=h.token()
+    h.evasion(true); h.evasion(false)
+    assert(not h.valid(op), "Movement epoch failed to invalidate released old operation")
+    h.scheduler.runFor(.15)
+    assert(h.metrics.prompts==0 and h.pending(), "Old settle delay continued across evasive ownership")
+    h.scheduler.runFor(2)
+    assert(h.metrics.prompts==1 and h.metrics.removed==1)
+end
+print("PASS: 13 standalone recovery/arbitration scenarios against actual lifecycle, opening, runner, skip, and tracking source")
 '''
 template=template.replace('__LIFECYCLE__',lifecycle).replace('__CONSTANTS__',constants).replace('__OPENING__',opening).replace('__RUNNER__',runner).replace('__SKIPPING__',skipping).replace('__STOPTRACKING__',stoptracking)
 
@@ -240,6 +263,7 @@ local function newCaptureHarness()
     local task = scheduler.task
     local os = {clock=scheduler.clock}
     local alive = true
+    local C = {State={}}
     local Enum = {HumanoidStateType={Dead="Dead"}}
     local function character()
         local ch={Parent=true,ChildAdded=newSignal(),root={Parent=true},hum={Health=100,Died=newSignal(),HealthChanged=newSignal(),StateChanged=newSignal(),state="Running"}}
